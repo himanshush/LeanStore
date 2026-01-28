@@ -1,0 +1,45 @@
+[package]
+name = "leanstore"
+version = "0.1.0"
+edition = "2021"
+authors = ["Your Name"]
+description = "A Rust implementation of LeanStore - a high-performance storage engine for modern hardware"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+# Atomic operations and synchronization
+parking_lot = "0.12"
+crossbeam-utils = "0.8"
+crossbeam-epoch = "0.9"
+
+# Async I/O (for io_uring support on Linux)
+tokio = { version = "1", features = ["full"], optional = true }
+
+# Error handling
+thiserror = "1.0"
+
+# Logging
+tracing = "0.1"
+
+# Serialization for pages
+bytemuck = { version = "1.14", features = ["derive"] }
+
+# Random for testing
+rand = "0.8"
+
+[dev-dependencies]
+criterion = "0.5"
+tempfile = "3"
+
+[features]
+default = []
+async-io = ["tokio"]
+
+[[bench]]
+name = "buffer_pool"
+harness = false
+
+[profile.release]
+lto = true
+codegen-units = 1

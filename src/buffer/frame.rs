@@ -4,6 +4,7 @@
 //! Each frame has associated metadata for synchronization and state tracking.
 
 use crate::sync::OptimisticLatch;
+use crate::wal::LSN;
 use crate::{PageId, PAGE_SIZE};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -43,7 +44,7 @@ impl From<u8> for FrameState {
 ///
 /// The frame contains:
 /// - An optimistic latch for synchronization
-/// - Metadata (page ID, state, dirty flag)
+/// - Metadata (page ID, state, dirty flag, LSN)
 /// - The actual page data (PAGE_SIZE bytes)
 ///
 /// # Safety
@@ -72,8 +73,12 @@ pub struct BufferFrame {
     /// Offset within parent page where the swizzled pointer is stored
     parent_slot: AtomicU64,
 
+    /// Log Sequence Number of the last modification to this page.
+    /// Used for WAL recovery - we only redo operations with LSN > page_lsn.
+    page_lsn: AtomicU64,
+
     /// Padding to align page data
-    _padding: [u8; 16],
+    _padding: [u8; 8],
 
     /// The actual page data
     /// Using UnsafeCell because we need interior mutability with custom sync
@@ -94,7 +99,8 @@ impl BufferFrame {
             dirty: AtomicU8::new(0),
             parent_page_id: AtomicU64::new(0),
             parent_slot: AtomicU64::new(0),
-            _padding: [0; 16],
+            page_lsn: AtomicU64::new(0),
+            _padding: [0; 8],
             data: UnsafeCell::new([0; PAGE_SIZE]),
         }
     }
@@ -166,6 +172,18 @@ impl BufferFrame {
         self.parent_slot.load(Ordering::Acquire)
     }
 
+    /// Get the page LSN (Log Sequence Number of last modification).
+    #[inline]
+    pub fn page_lsn(&self) -> LSN {
+        self.page_lsn.load(Ordering::Acquire)
+    }
+
+    /// Set the page LSN after a modification.
+    #[inline]
+    pub fn set_page_lsn(&self, lsn: LSN) {
+        self.page_lsn.store(lsn, Ordering::Release);
+    }
+
     /// Get a pointer to the page data.
     ///
     /// # Safety
@@ -213,6 +231,7 @@ impl BufferFrame {
         self.dirty.store(0, Ordering::Release);
         self.parent_page_id.store(0, Ordering::Release);
         self.parent_slot.store(0, Ordering::Release);
+        self.page_lsn.store(0, Ordering::Release);
     }
 }
 

@@ -89,6 +89,21 @@ Readers never block each other!
                       └─────────────────┘
 ```
 
+### Write-Ahead Logging (WAL)
+
+WAL ensures durability by logging all modifications before they are applied to data pages. The write-ahead protocol guarantees that log records are written to stable storage before the corresponding data pages.
+
+**Log Record Types:**
+- `PageWrite`: Full page image for redo
+- `BTreeInsert/Delete`: B-tree operations
+- `Checkpoint`: Marks consistent state for recovery
+
+**Recovery Process:**
+1. **Analysis**: Find last checkpoint and dirty pages
+2. **Redo**: Replay operations where `log_lsn > page_lsn`
+
+Each page tracks its `page_lsn` - the LSN of its last modification. During recovery, operations are only redone if needed, ensuring idempotence.
+
 ## Usage
 
 ```rust
@@ -148,9 +163,10 @@ cargo bench
 This is an educational implementation. Production use would require:
 
 - [x] Node splitting for B-tree (leaf and inner node splitting implemented)
+- [x] Write-ahead logging (WAL) for durability
+- [x] Recovery after crash (redo-based recovery implemented)
 - [ ] Node merging/rebalancing on delete
-- [ ] Write-ahead logging (WAL) for durability
-- [ ] Recovery after crash
+- [ ] Undo logging for transaction rollback
 - [ ] Range scans with sibling pointers
 - [ ] Async I/O (io_uring on Linux)
 - [ ] Direct I/O to bypass OS page cache

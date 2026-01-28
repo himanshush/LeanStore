@@ -69,6 +69,7 @@ pub mod btree;
 pub mod error;
 pub mod storage;
 pub mod sync;
+pub mod wal;
 
 pub use error::{Error, Result};
 

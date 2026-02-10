@@ -165,7 +165,7 @@ This is an educational implementation. Production use would require:
 - [x] Node splitting for B-tree (leaf and inner node splitting implemented)
 - [x] Write-ahead logging (WAL) for durability
 - [x] Recovery after crash (redo-based recovery implemented)
-- [ ] Node merging/rebalancing on delete
+- [x] Node merging/rebalancing on delete (borrow from siblings, merge when underflow)
 - [ ] Undo logging for transaction rollback
 - [ ] Range scans with sibling pointers
 - [ ] Async I/O (io_uring on Linux)

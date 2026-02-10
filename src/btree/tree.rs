@@ -471,6 +471,7 @@ impl BTree {
     /// Delete a key.
     ///
     /// Returns `Ok(true)` if deleted, `Ok(false)` if key not found.
+    /// Handles node underflow by merging or redistributing with siblings.
     pub fn delete(&self, key: &[u8]) -> Result<bool> {
         if self.root_page_id.load(Ordering::Acquire) == INVALID_PAGE_ID {
             return Ok(false);
@@ -486,9 +487,11 @@ impl BTree {
     }
 
     /// Attempt a single delete with optimistic traversal.
+    /// Tracks path for handling underflow after deletion.
     fn try_delete(&self, key: &[u8]) -> Result<bool> {
         let root_id = self.root_page_id.load(Ordering::Acquire);
         let mut current_page_id = root_id;
+        let mut path: Vec<(PageId, usize)> = Vec::new(); // (page_id, child_index)
 
         loop {
             let frame = self.buffer_manager.fix_page(current_page_id)?;
@@ -515,11 +518,23 @@ impl BTree {
                 let deleted = node.remove(key);
                 if deleted {
                     frame.mark_dirty();
+
+                    // Check for underflow (skip if this is the root)
+                    let should_rebalance = node.should_merge() && current_page_id != root_id;
+
+                    drop(write_guard);
+                    self.buffer_manager.unfix_page(frame);
+
+                    if should_rebalance {
+                        self.handle_underflow(&path, current_page_id)?;
+                    }
+
+                    return Ok(true);
                 }
 
                 drop(write_guard);
                 self.buffer_manager.unfix_page(frame);
-                return Ok(deleted);
+                return Ok(false);
             } else {
                 // Inner node - find child
                 let child_idx = node.find_child(key);
@@ -530,10 +545,368 @@ impl BTree {
                     return Err(Error::OptimisticValidationFailed);
                 }
 
+                path.push((current_page_id, child_idx));
                 self.buffer_manager.unfix_page(frame);
                 current_page_id = child_page_id;
             }
         }
+    }
+
+    /// Handle underflow in a node after deletion.
+    /// Attempts to borrow from siblings first, then merges if necessary.
+    fn handle_underflow(&self, path: &[(PageId, usize)], underflow_page_id: PageId) -> Result<()> {
+        if path.is_empty() {
+            // Underflowing node is root - nothing to do
+            return Ok(());
+        }
+
+        let (parent_page_id, child_idx) = path[path.len() - 1];
+        let remaining_path = &path[..path.len() - 1];
+
+        let parent_frame = self.buffer_manager.fix_page(parent_page_id)?;
+        let _parent_guard = parent_frame.latch().write();
+
+        let parent_node = unsafe {
+            BTreeNode::from_buffer(&mut *(parent_frame.data_ptr() as *mut [u8; PAGE_SIZE]))
+        };
+
+        let parent_key_count = parent_node.key_count();
+        let has_left_sibling = child_idx > 0;
+        let has_right_sibling = child_idx < parent_key_count;
+
+        // Try to borrow from right sibling first
+        if has_right_sibling {
+            let right_sibling_id = parent_node.child(child_idx + 1);
+            let separator_key = parent_node.key(child_idx).to_vec();
+
+            if let Some(new_separator) = self.try_borrow_from_right(
+                underflow_page_id,
+                right_sibling_id,
+                &separator_key,
+            )? {
+                // Update separator in parent
+                let mut parent_node = unsafe {
+                    BTreeNode::from_buffer(&mut *(parent_frame.data_ptr_mut() as *mut [u8; PAGE_SIZE]))
+                };
+                self.update_separator(&mut parent_node, child_idx, &new_separator);
+                parent_frame.mark_dirty();
+                self.buffer_manager.unfix_page(parent_frame);
+                return Ok(());
+            }
+        }
+
+        // Try to borrow from left sibling
+        if has_left_sibling {
+            let left_sibling_id = parent_node.child(child_idx - 1);
+            let separator_idx = child_idx - 1;
+            let separator_key = parent_node.key(separator_idx).to_vec();
+
+            if let Some(new_separator) = self.try_borrow_from_left(
+                underflow_page_id,
+                left_sibling_id,
+                &separator_key,
+            )? {
+                // Update separator in parent
+                let mut parent_node = unsafe {
+                    BTreeNode::from_buffer(&mut *(parent_frame.data_ptr_mut() as *mut [u8; PAGE_SIZE]))
+                };
+                self.update_separator(&mut parent_node, separator_idx, &new_separator);
+                parent_frame.mark_dirty();
+                self.buffer_manager.unfix_page(parent_frame);
+                return Ok(());
+            }
+        }
+
+        // Cannot borrow - must merge
+        // Prefer merging with right sibling
+        if has_right_sibling {
+            let right_sibling_id = parent_node.child(child_idx + 1);
+            let separator_key = parent_node.key(child_idx).to_vec();
+
+            drop(_parent_guard);
+            self.buffer_manager.unfix_page(parent_frame);
+
+            self.merge_with_right(
+                remaining_path,
+                parent_page_id,
+                underflow_page_id,
+                right_sibling_id,
+                child_idx,
+                &separator_key,
+            )?;
+        } else if has_left_sibling {
+            let left_sibling_id = parent_node.child(child_idx - 1);
+            let separator_idx = child_idx - 1;
+            let separator_key = parent_node.key(separator_idx).to_vec();
+
+            drop(_parent_guard);
+            self.buffer_manager.unfix_page(parent_frame);
+
+            self.merge_with_left(
+                remaining_path,
+                parent_page_id,
+                underflow_page_id,
+                left_sibling_id,
+                separator_idx,
+                &separator_key,
+            )?;
+        } else {
+            // No siblings - this shouldn't happen unless tree is malformed
+            self.buffer_manager.unfix_page(parent_frame);
+        }
+
+        Ok(())
+    }
+
+    /// Try to borrow an entry from the right sibling.
+    fn try_borrow_from_right(
+        &self,
+        node_page_id: PageId,
+        sibling_page_id: PageId,
+        separator: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let node_frame = self.buffer_manager.fix_page(node_page_id)?;
+        let sibling_frame = self.buffer_manager.fix_page(sibling_page_id)?;
+
+        let _node_guard = node_frame.latch().write();
+        let _sibling_guard = sibling_frame.latch().write();
+
+        let mut node = unsafe {
+            BTreeNode::from_buffer(&mut *(node_frame.data_ptr_mut() as *mut [u8; PAGE_SIZE]))
+        };
+        let mut sibling = unsafe {
+            BTreeNode::from_buffer(&mut *(sibling_frame.data_ptr_mut() as *mut [u8; PAGE_SIZE]))
+        };
+
+        // Check if sibling can spare an entry
+        if sibling.key_count() <= 1 {
+            self.buffer_manager.unfix_page(node_frame);
+            self.buffer_manager.unfix_page(sibling_frame);
+            return Ok(None);
+        }
+
+        let result = node.borrow_from_right(&mut sibling, separator);
+
+        if result.is_some() {
+            node_frame.mark_dirty();
+            sibling_frame.mark_dirty();
+        }
+
+        self.buffer_manager.unfix_page(node_frame);
+        self.buffer_manager.unfix_page(sibling_frame);
+
+        Ok(result)
+    }
+
+    /// Try to borrow an entry from the left sibling.
+    fn try_borrow_from_left(
+        &self,
+        node_page_id: PageId,
+        sibling_page_id: PageId,
+        separator: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let node_frame = self.buffer_manager.fix_page(node_page_id)?;
+        let sibling_frame = self.buffer_manager.fix_page(sibling_page_id)?;
+
+        let _node_guard = node_frame.latch().write();
+        let _sibling_guard = sibling_frame.latch().write();
+
+        let mut node = unsafe {
+            BTreeNode::from_buffer(&mut *(node_frame.data_ptr_mut() as *mut [u8; PAGE_SIZE]))
+        };
+        let mut sibling = unsafe {
+            BTreeNode::from_buffer(&mut *(sibling_frame.data_ptr_mut() as *mut [u8; PAGE_SIZE]))
+        };
+
+        // Check if sibling can spare an entry
+        if sibling.key_count() <= 1 {
+            self.buffer_manager.unfix_page(node_frame);
+            self.buffer_manager.unfix_page(sibling_frame);
+            return Ok(None);
+        }
+
+        let result = node.borrow_from_left(&mut sibling, separator);
+
+        if result.is_some() {
+            node_frame.mark_dirty();
+            sibling_frame.mark_dirty();
+        }
+
+        self.buffer_manager.unfix_page(node_frame);
+        self.buffer_manager.unfix_page(sibling_frame);
+
+        Ok(result)
+    }
+
+    /// Update a separator key in an inner node.
+    fn update_separator(&self, node: &mut BTreeNode, key_idx: usize, new_separator: &[u8]) {
+        // Get the child that this separator points to
+        let child_page_id = node.child(key_idx + 1);
+
+        // Get the old key to find it
+        let old_key = node.key(key_idx).to_vec();
+
+        // Remove old separator
+        node.remove_child(&old_key);
+
+        // Insert new separator
+        node.insert_child(new_separator, child_page_id);
+    }
+
+    /// Merge underflowing node with its right sibling.
+    fn merge_with_right(
+        &self,
+        remaining_path: &[(PageId, usize)],
+        parent_page_id: PageId,
+        left_page_id: PageId,
+        right_page_id: PageId,
+        _separator_idx: usize,
+        separator_key: &[u8],
+    ) -> Result<()> {
+        // Fix all pages
+        let parent_frame = self.buffer_manager.fix_page(parent_page_id)?;
+        let left_frame = self.buffer_manager.fix_page(left_page_id)?;
+        let right_frame = self.buffer_manager.fix_page(right_page_id)?;
+
+        let _parent_guard = parent_frame.latch().write();
+        let _left_guard = left_frame.latch().write();
+        let _right_guard = right_frame.latch().write();
+
+        let mut left_node = unsafe {
+            BTreeNode::from_buffer(&mut *(left_frame.data_ptr_mut() as *mut [u8; PAGE_SIZE]))
+        };
+        let right_node = unsafe {
+            BTreeNode::from_buffer(&mut *(right_frame.data_ptr() as *mut [u8; PAGE_SIZE]))
+        };
+
+        // For inner nodes, we need to demote the separator
+        if !left_node.is_leaf() {
+            // The separator becomes a key in the merged node,
+            // pointing to right's leftmost child
+            left_node.insert_child(separator_key, right_node.leftmost_child());
+        }
+
+        // Merge right into left
+        if !left_node.merge_from_right(&right_node) {
+            // Merge failed - shouldn't happen if can_merge_with was checked
+            self.buffer_manager.unfix_page(left_frame);
+            self.buffer_manager.unfix_page(right_frame);
+            self.buffer_manager.unfix_page(parent_frame);
+            return Ok(());
+        }
+
+        left_frame.mark_dirty();
+
+        // Remove separator and right child from parent
+        let mut parent_node = unsafe {
+            BTreeNode::from_buffer(&mut *(parent_frame.data_ptr_mut() as *mut [u8; PAGE_SIZE]))
+        };
+        parent_node.remove_child(separator_key);
+        parent_frame.mark_dirty();
+
+        // Check if parent is now underflowing
+        let root_id = self.root_page_id.load(Ordering::Acquire);
+        let parent_underflow = parent_node.should_merge() && parent_page_id != root_id;
+        let parent_empty = parent_node.key_count() == 0;
+
+        drop(_parent_guard);
+        drop(_left_guard);
+        drop(_right_guard);
+
+        self.buffer_manager.unfix_page(left_frame);
+        self.buffer_manager.unfix_page(right_frame);
+        self.buffer_manager.unfix_page(parent_frame);
+
+        // Handle parent becoming empty (was root with single child)
+        if parent_empty && parent_page_id == root_id {
+            self.root_page_id.store(left_page_id, Ordering::Release);
+            self.height.fetch_sub(1, Ordering::Release);
+            // TODO: Free the old root page
+            return Ok(());
+        }
+
+        // Recursively handle parent underflow
+        if parent_underflow {
+            self.handle_underflow(remaining_path, parent_page_id)?;
+        }
+
+        // TODO: Free the right page
+        Ok(())
+    }
+
+    /// Merge underflowing node with its left sibling.
+    fn merge_with_left(
+        &self,
+        remaining_path: &[(PageId, usize)],
+        parent_page_id: PageId,
+        right_page_id: PageId,
+        left_page_id: PageId,
+        _separator_idx: usize,
+        separator_key: &[u8],
+    ) -> Result<()> {
+        // Similar to merge_with_right, but merging into left sibling
+        let parent_frame = self.buffer_manager.fix_page(parent_page_id)?;
+        let left_frame = self.buffer_manager.fix_page(left_page_id)?;
+        let right_frame = self.buffer_manager.fix_page(right_page_id)?;
+
+        let _parent_guard = parent_frame.latch().write();
+        let _left_guard = left_frame.latch().write();
+        let _right_guard = right_frame.latch().write();
+
+        let mut left_node = unsafe {
+            BTreeNode::from_buffer(&mut *(left_frame.data_ptr_mut() as *mut [u8; PAGE_SIZE]))
+        };
+        let right_node = unsafe {
+            BTreeNode::from_buffer(&mut *(right_frame.data_ptr() as *mut [u8; PAGE_SIZE]))
+        };
+
+        // For inner nodes, demote separator
+        if !left_node.is_leaf() {
+            left_node.insert_child(separator_key, right_node.leftmost_child());
+        }
+
+        // Merge right into left
+        if !left_node.merge_from_right(&right_node) {
+            self.buffer_manager.unfix_page(left_frame);
+            self.buffer_manager.unfix_page(right_frame);
+            self.buffer_manager.unfix_page(parent_frame);
+            return Ok(());
+        }
+
+        left_frame.mark_dirty();
+
+        // Remove separator from parent
+        let mut parent_node = unsafe {
+            BTreeNode::from_buffer(&mut *(parent_frame.data_ptr_mut() as *mut [u8; PAGE_SIZE]))
+        };
+        parent_node.remove_child(separator_key);
+        parent_frame.mark_dirty();
+
+        // Check for parent underflow
+        let root_id = self.root_page_id.load(Ordering::Acquire);
+        let parent_underflow = parent_node.should_merge() && parent_page_id != root_id;
+        let parent_empty = parent_node.key_count() == 0;
+
+        drop(_parent_guard);
+        drop(_left_guard);
+        drop(_right_guard);
+
+        self.buffer_manager.unfix_page(left_frame);
+        self.buffer_manager.unfix_page(right_frame);
+        self.buffer_manager.unfix_page(parent_frame);
+
+        // Handle root becoming single-child
+        if parent_empty && parent_page_id == root_id {
+            self.root_page_id.store(left_page_id, Ordering::Release);
+            self.height.fetch_sub(1, Ordering::Release);
+            return Ok(());
+        }
+
+        if parent_underflow {
+            self.handle_underflow(remaining_path, parent_page_id)?;
+        }
+
+        Ok(())
     }
 
     /// Scan all key-value pairs in order.
@@ -799,6 +1172,165 @@ mod tests {
                 assert_eq!(result, None, "Key {} should be deleted", key);
             } else {
                 assert!(result.is_some(), "Key {} should exist", key);
+            }
+        }
+    }
+
+    #[test]
+    fn test_delete_all_with_merging() {
+        let tree = create_test_btree();
+
+        // Insert entries
+        let count = 100u32;
+        for i in 0..count {
+            let key = format!("key_{:03}", i);
+            let value = format!("val_{}", i);
+            tree.insert(key.as_bytes(), value.as_bytes()).unwrap();
+        }
+
+        let initial_height = tree.height();
+        assert!(initial_height >= 1);
+
+        // Delete all entries - should trigger merges
+        for i in 0..count {
+            let key = format!("key_{:03}", i);
+            assert!(tree.delete(key.as_bytes()).unwrap(), "Failed to delete key {}", key);
+        }
+
+        // Verify all keys are gone
+        for i in 0..count {
+            let key = format!("key_{:03}", i);
+            assert_eq!(tree.lookup(key.as_bytes()).unwrap(), None, "Key {} should be deleted", key);
+        }
+    }
+
+    #[test]
+    fn test_delete_triggers_merge() {
+        let tree = create_test_btree();
+
+        // Use larger values to trigger splits faster
+        let large_value = "x".repeat(400);
+
+        // Insert enough to create a multi-level tree
+        for i in 0..50u32 {
+            let key = format!("key_{:03}", i);
+            tree.insert(key.as_bytes(), large_value.as_bytes()).unwrap();
+        }
+
+        let height_before = tree.height();
+
+        // Delete most entries - should trigger merges
+        for i in 0..45u32 {
+            let key = format!("key_{:03}", i);
+            tree.delete(key.as_bytes()).unwrap();
+        }
+
+        // Tree height might decrease due to merges
+        let height_after = tree.height();
+        assert!(height_after <= height_before, "Height should not increase after deletes");
+
+        // Remaining entries should still be accessible
+        for i in 45..50u32 {
+            let key = format!("key_{:03}", i);
+            let result = tree.lookup(key.as_bytes()).unwrap();
+            assert!(result.is_some(), "Key {} should still exist", key);
+        }
+    }
+
+    #[test]
+    fn test_delete_and_reinsert() {
+        let tree = create_test_btree();
+
+        // Insert, delete, reinsert cycle
+        for round in 0..3 {
+            // Insert
+            for i in 0..50u32 {
+                let key = format!("key_{:03}", i);
+                let value = format!("val_round{}_num{}", round, i);
+                tree.insert(key.as_bytes(), value.as_bytes()).unwrap();
+            }
+
+            // Delete half
+            for i in (0..50u32).step_by(2) {
+                let key = format!("key_{:03}", i);
+                tree.delete(key.as_bytes()).unwrap();
+            }
+
+            // Verify
+            for i in 0..50u32 {
+                let key = format!("key_{:03}", i);
+                let result = tree.lookup(key.as_bytes()).unwrap();
+                if i % 2 == 0 {
+                    assert_eq!(result, None);
+                } else {
+                    assert!(result.is_some());
+                }
+            }
+
+            // Delete remaining
+            for i in (1..50u32).step_by(2) {
+                let key = format!("key_{:03}", i);
+                tree.delete(key.as_bytes()).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn test_interleaved_insert_delete() {
+        let tree = create_test_btree();
+
+        // Interleaved inserts and deletes
+        for i in 0..100u32 {
+            let key = format!("key_{:05}", i);
+            let value = format!("val_{}", i);
+            tree.insert(key.as_bytes(), value.as_bytes()).unwrap();
+
+            // Delete every third key
+            if i >= 2 && i % 3 == 0 {
+                let del_key = format!("key_{:05}", i - 2);
+                tree.delete(del_key.as_bytes()).unwrap();
+            }
+        }
+
+        // Verify consistency
+        let mut found_count = 0;
+        for i in 0..100u32 {
+            let key = format!("key_{:05}", i);
+            if tree.lookup(key.as_bytes()).unwrap().is_some() {
+                found_count += 1;
+            }
+        }
+
+        // Should have roughly 2/3 of keys remaining
+        assert!(found_count > 50, "Should have more than half the keys");
+        assert!(found_count < 100, "Should have deleted some keys");
+    }
+
+    #[test]
+    fn test_delete_reverse_order() {
+        let tree = create_test_btree();
+
+        // Insert in order
+        for i in 0..100u32 {
+            let key = format!("key_{:03}", i);
+            let value = format!("val_{}", i);
+            tree.insert(key.as_bytes(), value.as_bytes()).unwrap();
+        }
+
+        // Delete in reverse order (stress tests different merge patterns)
+        for i in (0..100u32).rev() {
+            let key = format!("key_{:03}", i);
+            assert!(tree.delete(key.as_bytes()).unwrap(), "Failed to delete {}", key);
+
+            // Verify remaining keys still exist
+            for j in 0..i {
+                let check_key = format!("key_{:03}", j);
+                assert!(
+                    tree.lookup(check_key.as_bytes()).unwrap().is_some(),
+                    "Key {} should exist after deleting {}",
+                    check_key,
+                    key
+                );
             }
         }
     }

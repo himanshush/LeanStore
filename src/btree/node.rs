@@ -384,9 +384,296 @@ impl<'a> BTreeNode<'a> {
     }
 
     /// Check if the node can be merged with a sibling.
+    /// Returns true if the node is underflowing (less than 1/4 full).
     pub fn should_merge(&self) -> bool {
-        // Very conservative: only merge if less than 1/4 full
+        // Merge if less than 1/4 full
         self.free_space() > PAGE_SIZE * 3 / 4
+    }
+
+    /// Check if this node can be merged with the given sibling.
+    /// Returns true if combined entries will fit in a single node.
+    pub fn can_merge_with(&self, sibling: &BTreeNode) -> bool {
+        // Calculate space used by both nodes
+        let self_used = PAGE_SIZE - self.free_space();
+        let sibling_used = PAGE_SIZE - sibling.free_space();
+
+        // Account for header (only need one)
+        let combined = self_used + sibling_used - HEADER_SIZE;
+
+        // Leave some margin for safety
+        combined < PAGE_SIZE - 100
+    }
+
+    /// Merge all entries from the sibling into this node.
+    /// The sibling should be the RIGHT sibling (has larger keys).
+    /// Returns true if merge was successful.
+    pub fn merge_from_right(&mut self, sibling: &BTreeNode) -> bool {
+        debug_assert!(self.is_leaf() == sibling.is_leaf());
+
+        if !self.can_merge_with(sibling) {
+            return false;
+        }
+
+        if self.is_leaf() {
+            // Copy all entries from sibling
+            for i in 0..sibling.key_count() {
+                let key = sibling.key(i).to_vec();
+                let value = sibling.value(i).to_vec();
+                if !self.insert(&key, &value) {
+                    return false;
+                }
+            }
+        } else {
+            // For inner nodes, we also need to handle the leftmost child
+            // The separator key from parent becomes a key in the merged node
+            for i in 0..sibling.key_count() {
+                let key = sibling.key(i).to_vec();
+                let child = sibling.child(i + 1);
+                if !self.insert_child(&key, child) {
+                    return false;
+                }
+            }
+        }
+
+        true
+    }
+
+    /// Merge all entries from the sibling into this node.
+    /// The sibling should be the LEFT sibling (has smaller keys).
+    /// Returns true if merge was successful.
+    pub fn merge_from_left(&mut self, sibling: &BTreeNode) -> bool {
+        debug_assert!(self.is_leaf() == sibling.is_leaf());
+
+        if !self.can_merge_with(sibling) {
+            return false;
+        }
+
+        if self.is_leaf() {
+            // We need to insert sibling's entries, which are smaller
+            // Collect our entries first
+            let my_entries: Vec<_> = (0..self.key_count())
+                .map(|i| (self.key(i).to_vec(), self.value(i).to_vec()))
+                .collect();
+
+            // Re-initialize and insert sibling's entries first
+            self.init_leaf();
+
+            for i in 0..sibling.key_count() {
+                let key = sibling.key(i).to_vec();
+                let value = sibling.value(i).to_vec();
+                if !self.insert(&key, &value) {
+                    return false;
+                }
+            }
+
+            // Then insert our entries
+            for (key, value) in my_entries {
+                if !self.insert(&key, &value) {
+                    return false;
+                }
+            }
+        } else {
+            // Similar for inner nodes
+            let my_entries: Vec<_> = (0..self.key_count())
+                .map(|i| (self.key(i).to_vec(), self.child(i + 1)))
+                .collect();
+            let my_leftmost = self.leftmost_child();
+
+            let level = self.level();
+            self.init_inner(level as u16);
+
+            // Set leftmost to sibling's leftmost
+            self.set_leftmost_child(sibling.leftmost_child());
+
+            // Insert sibling's entries
+            for i in 0..sibling.key_count() {
+                let key = sibling.key(i).to_vec();
+                let child = sibling.child(i + 1);
+                if !self.insert_child(&key, child) {
+                    return false;
+                }
+            }
+
+            // Insert our entries (need separator key from parent for leftmost)
+            // The caller must handle inserting the separator
+            for (key, child) in my_entries {
+                if !self.insert_child(&key, child) {
+                    return false;
+                }
+            }
+
+            // Note: my_leftmost should become a child via the parent's separator
+            let _ = my_leftmost; // Will be handled by caller
+        }
+
+        true
+    }
+
+    /// Remove a key and its associated child pointer from an inner node.
+    /// The child removed is the one to the RIGHT of the key.
+    /// Returns true if the key was found and removed.
+    pub fn remove_child(&mut self, key: &[u8]) -> bool {
+        debug_assert!(!self.is_leaf());
+
+        let pos = match self.search(key) {
+            Ok(pos) => pos,
+            Err(_) => return false,
+        };
+
+        let count = self.key_count();
+
+        // Shift slots to fill the gap
+        if pos < count - 1 {
+            let src_offset = HEADER_SIZE + (pos + 1) * SLOT_SIZE;
+            let dst_offset = HEADER_SIZE + pos * SLOT_SIZE;
+            let shift_len = (count - pos - 1) * SLOT_SIZE;
+            self.data.copy_within(src_offset..src_offset + shift_len, dst_offset);
+        }
+
+        // Update header
+        let header = self.header_mut();
+        header.key_count -= 1;
+        header.data_offset -= SLOT_SIZE as u16;
+
+        true
+    }
+
+    /// Remove the leftmost child and the first separator key.
+    /// Returns the removed separator key and makes child(1) the new leftmost.
+    /// Used when merging with left sibling.
+    pub fn remove_leftmost_separator(&mut self) -> Option<Vec<u8>> {
+        debug_assert!(!self.is_leaf());
+
+        if self.key_count() == 0 {
+            return None;
+        }
+
+        // Get the first separator key
+        let separator = self.key(0).to_vec();
+
+        // The new leftmost child is child(1) = the child after the first separator
+        let new_leftmost = self.child(1);
+
+        // Remove the first slot
+        let count = self.key_count();
+        if count > 1 {
+            let src_offset = HEADER_SIZE + SLOT_SIZE;
+            let dst_offset = HEADER_SIZE;
+            let shift_len = (count - 1) * SLOT_SIZE;
+            self.data.copy_within(src_offset..src_offset + shift_len, dst_offset);
+        }
+
+        // Update header
+        let header = self.header_mut();
+        header.key_count -= 1;
+        header.data_offset -= SLOT_SIZE as u16;
+        header.leftmost_child = new_leftmost;
+
+        Some(separator)
+    }
+
+    /// Try to borrow a key from the right sibling to balance.
+    /// Returns the new separator key if successful.
+    pub fn borrow_from_right(&mut self, sibling: &mut BTreeNode, old_separator: &[u8]) -> Option<Vec<u8>> {
+        debug_assert!(self.is_leaf() == sibling.is_leaf());
+
+        // Can only borrow if sibling has enough entries
+        if sibling.key_count() <= 1 {
+            return None;
+        }
+
+        if self.is_leaf() {
+            // Borrow the first entry from sibling
+            let key = sibling.key(0).to_vec();
+            let value = sibling.value(0).to_vec();
+
+            // Insert into self
+            if !self.insert(&key, &value) {
+                return None;
+            }
+
+            // Remove from sibling
+            sibling.remove(&key);
+
+            // New separator is sibling's new first key
+            Some(sibling.key(0).to_vec())
+        } else {
+            // For inner nodes: move first child of sibling to self
+            let borrowed_key = sibling.key(0).to_vec();
+            let _borrowed_child = sibling.child(1);
+
+            // Insert old separator and borrowed child into self
+            if !self.insert_child(old_separator, sibling.leftmost_child()) {
+                return None;
+            }
+
+            // Update sibling's leftmost child
+            sibling.remove_leftmost_separator();
+
+            Some(borrowed_key)
+        }
+    }
+
+    /// Try to borrow a key from the left sibling to balance.
+    /// Returns the new separator key if successful.
+    pub fn borrow_from_left(&mut self, sibling: &mut BTreeNode, old_separator: &[u8]) -> Option<Vec<u8>> {
+        debug_assert!(self.is_leaf() == sibling.is_leaf());
+
+        // Can only borrow if sibling has enough entries
+        let sibling_count = sibling.key_count();
+        if sibling_count <= 1 {
+            return None;
+        }
+
+        if self.is_leaf() {
+            // Borrow the last entry from sibling
+            let last_idx = sibling_count - 1;
+            let key = sibling.key(last_idx).to_vec();
+            let value = sibling.value(last_idx).to_vec();
+
+            // Insert into self
+            if !self.insert(&key, &value) {
+                return None;
+            }
+
+            // Remove from sibling
+            sibling.remove(&key);
+
+            // New separator is the borrowed key
+            Some(key)
+        } else {
+            // For inner nodes
+            let last_idx = sibling_count - 1;
+            let borrowed_key = sibling.key(last_idx).to_vec();
+            let borrowed_child = sibling.child(last_idx + 1);
+
+            // Our old leftmost becomes a child with old_separator as key
+            let old_leftmost = self.leftmost_child();
+
+            // Insert old separator pointing to old leftmost
+            // But we need to prepend, so collect entries first
+            let my_entries: Vec<_> = (0..self.key_count())
+                .map(|i| (self.key(i).to_vec(), self.child(i + 1)))
+                .collect();
+
+            let level = self.level();
+            self.init_inner(level as u16);
+            self.set_leftmost_child(borrowed_child);
+
+            // Insert old separator with old leftmost as child
+            self.insert_child(old_separator, old_leftmost);
+
+            // Restore our entries
+            for (k, c) in my_entries {
+                self.insert_child(&k, c);
+            }
+
+            // Remove last entry from sibling
+            sibling.remove_child(&borrowed_key);
+
+            // New separator is the borrowed key
+            Some(borrowed_key)
+        }
     }
 
     /// Split a leaf node, moving the upper half of entries to the sibling.
@@ -777,5 +1064,206 @@ mod tests {
         assert_eq!(node.child(0), 10); // leftmost
         assert_eq!(node.child(1), 20); // after "m"
         assert_eq!(node.child(2), 30); // after "z"
+    }
+
+    #[test]
+    fn test_merge_leaf_from_right() {
+        let mut buffer1 = create_node();
+        let mut buffer2 = create_node();
+
+        let mut left = BTreeNode::from_buffer(&mut buffer1);
+        let mut right = BTreeNode::from_buffer(&mut buffer2);
+
+        left.init_leaf();
+        right.init_leaf();
+
+        // Insert entries into left
+        left.insert(b"a", b"1");
+        left.insert(b"b", b"2");
+
+        // Insert entries into right
+        right.insert(b"c", b"3");
+        right.insert(b"d", b"4");
+
+        assert_eq!(left.key_count(), 2);
+        assert_eq!(right.key_count(), 2);
+
+        // Merge right into left
+        assert!(left.merge_from_right(&right));
+
+        // Verify merged result
+        assert_eq!(left.key_count(), 4);
+        assert_eq!(left.key(0), b"a");
+        assert_eq!(left.key(1), b"b");
+        assert_eq!(left.key(2), b"c");
+        assert_eq!(left.key(3), b"d");
+
+        assert_eq!(left.value(0), b"1");
+        assert_eq!(left.value(1), b"2");
+        assert_eq!(left.value(2), b"3");
+        assert_eq!(left.value(3), b"4");
+    }
+
+    #[test]
+    fn test_can_merge_with() {
+        let mut buffer1 = create_node();
+        let mut buffer2 = create_node();
+
+        let mut node1 = BTreeNode::from_buffer(&mut buffer1);
+        let mut node2 = BTreeNode::from_buffer(&mut buffer2);
+
+        node1.init_leaf();
+        node2.init_leaf();
+
+        // Empty nodes can merge
+        assert!(node1.can_merge_with(&node2));
+
+        // Add some entries
+        for i in 0..10 {
+            let key = format!("key_{}", i);
+            let value = format!("val_{}", i);
+            node1.insert(key.as_bytes(), value.as_bytes());
+        }
+
+        // Still should be able to merge (nodes not very full)
+        assert!(node1.can_merge_with(&node2));
+    }
+
+    #[test]
+    fn test_remove_child() {
+        let mut buffer = create_node();
+        let mut node = BTreeNode::from_buffer(&mut buffer);
+        node.init_inner(1);
+
+        node.set_leftmost_child(100);
+        node.insert_child(b"key_a", 150);
+        node.insert_child(b"key_b", 200);
+        node.insert_child(b"key_c", 250);
+
+        assert_eq!(node.key_count(), 3);
+
+        // Remove key_b
+        assert!(node.remove_child(b"key_b"));
+        assert_eq!(node.key_count(), 2);
+
+        // Verify remaining structure
+        assert_eq!(node.child(0), 100); // leftmost
+        assert_eq!(node.key(0), b"key_a");
+        assert_eq!(node.child(1), 150);
+        assert_eq!(node.key(1), b"key_c");
+        assert_eq!(node.child(2), 250);
+
+        // Remove non-existent key
+        assert!(!node.remove_child(b"key_b"));
+        assert_eq!(node.key_count(), 2);
+    }
+
+    #[test]
+    fn test_borrow_from_right_leaf() {
+        let mut buffer1 = create_node();
+        let mut buffer2 = create_node();
+
+        let mut left = BTreeNode::from_buffer(&mut buffer1);
+        let mut right = BTreeNode::from_buffer(&mut buffer2);
+
+        left.init_leaf();
+        right.init_leaf();
+
+        // Left has one entry
+        left.insert(b"a", b"1");
+
+        // Right has multiple entries
+        right.insert(b"c", b"3");
+        right.insert(b"d", b"4");
+        right.insert(b"e", b"5");
+
+        assert_eq!(left.key_count(), 1);
+        assert_eq!(right.key_count(), 3);
+
+        // Borrow from right
+        let new_separator = left.borrow_from_right(&mut right, b"b");
+        assert!(new_separator.is_some());
+
+        // Left should now have 2 entries
+        assert_eq!(left.key_count(), 2);
+        assert_eq!(left.key(0), b"a");
+        assert_eq!(left.key(1), b"c");
+
+        // Right should have 2 entries
+        assert_eq!(right.key_count(), 2);
+        assert_eq!(right.key(0), b"d");
+
+        // New separator should be first key of right
+        assert_eq!(new_separator.unwrap(), b"d");
+    }
+
+    #[test]
+    fn test_borrow_from_left_leaf() {
+        let mut buffer1 = create_node();
+        let mut buffer2 = create_node();
+
+        let mut right = BTreeNode::from_buffer(&mut buffer1);
+        let mut left = BTreeNode::from_buffer(&mut buffer2);
+
+        left.init_leaf();
+        right.init_leaf();
+
+        // Left has multiple entries
+        left.insert(b"a", b"1");
+        left.insert(b"b", b"2");
+        left.insert(b"c", b"3");
+
+        // Right has one entry
+        right.insert(b"e", b"5");
+
+        assert_eq!(left.key_count(), 3);
+        assert_eq!(right.key_count(), 1);
+
+        // Borrow from left
+        let new_separator = right.borrow_from_left(&mut left, b"d");
+        assert!(new_separator.is_some());
+
+        // Right should now have 2 entries
+        assert_eq!(right.key_count(), 2);
+        assert_eq!(right.key(0), b"c");
+        assert_eq!(right.key(1), b"e");
+
+        // Left should have 2 entries
+        assert_eq!(left.key_count(), 2);
+
+        // New separator should be the borrowed key
+        assert_eq!(new_separator.unwrap(), b"c");
+    }
+
+    #[test]
+    fn test_should_merge() {
+        let mut buffer = create_node();
+        let mut node = BTreeNode::from_buffer(&mut buffer);
+        node.init_leaf();
+
+        // Empty node should merge
+        assert!(node.should_merge());
+
+        // Add a few entries - should still want to merge (< 1/4 full)
+        for i in 0..5 {
+            let key = format!("key_{}", i);
+            let value = format!("val_{}", i);
+            node.insert(key.as_bytes(), value.as_bytes());
+        }
+
+        // Still mostly empty, should want to merge
+        assert!(node.should_merge());
+
+        // Fill up the node more
+        for i in 5..200 {
+            let key = format!("key_{:03}", i);
+            let value = format!("value_{:03}", i);
+            if !node.insert(key.as_bytes(), value.as_bytes()) {
+                break;
+            }
+        }
+
+        // Now should not want to merge (node is more full)
+        assert!(!node.should_merge());
     }
 }
